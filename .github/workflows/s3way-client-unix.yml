@@ -1,0 +1,392 @@
+name: S3way Rdesk Client - Linux and macOS
+
+on:
+  push:
+    branches:
+      - s3way-client
+    paths:
+      - "src/**"
+      - "flutter/**"
+      - "libs/**"
+      - "build.py"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "vcpkg.json"
+      - "appimage/**"
+      - ".github/workflows/s3way-client-unix.yml"
+      - ".github/scripts/s3way-*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  VERSION: "0.1.0"
+  RUST_VERSION: "1.75"
+  MAC_RUST_VERSION: "1.81"
+  FLUTTER_VERSION: "3.24.5"
+  FLUTTER_MAC_VERSION: "3.44.9"
+  VCPKG_COMMIT_ID: "9e593bb18ea69cc5095e012465dcd675a822ed0d"
+  S3WAY_ID_SERVER: ${{ vars.S3WAY_ID_SERVER || 'rustdesk.s3way.com' }}
+  S3WAY_RELAY_SERVER: ${{ vars.S3WAY_RELAY_SERVER || vars.S3WAY_ID_SERVER || 'rustdesk.s3way.com' }}
+  S3WAY_PUBLIC_KEY: ${{ vars.S3WAY_PUBLIC_KEY }}
+
+jobs:
+  validate-config:
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout source code
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          persist-credentials: false
+
+      - name: Check packaging scripts
+        run: |
+          bash -n .github/scripts/s3way-package-linux-deb.sh
+          bash .github/scripts/s3way-test-package-linux-deb.sh
+          python3 .github/scripts/s3way-test-merge-macos.py
+
+      - name: Validate build configuration
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import base64
+          import os
+          for name in ("S3WAY_ID_SERVER", "S3WAY_RELAY_SERVER"):
+              value = os.environ.get(name, "").strip()
+              if not value or any(char.isspace() for char in value):
+                  raise SystemExit(f"Invalid or missing {name}")
+          try:
+              key = base64.b64decode(os.environ["S3WAY_PUBLIC_KEY"], validate=True)
+              if len(key) != 32:
+                  raise ValueError("Expected 32-byte public key")
+          except (KeyError, ValueError) as error:
+              raise SystemExit("Set S3WAY_PUBLIC_KEY to the RustDesk server public key") from error
+          PY
+
+  generate-bridge:
+    needs: validate-config
+    uses: ./.github/workflows/bridge.yml
+    with:
+      use-cache: false
+
+  build-linux:
+    needs: generate-bridge
+    runs-on: ubuntu-22.04
+    timeout-minutes: 360
+    steps:
+      - name: Checkout source code
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          persist-credentials: false
+          submodules: recursive
+
+      - name: Prepare build runner
+        shell: bash
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y nasm libva-dev qemu-user-static
+
+      - name: Set swap space
+        uses: pierotofy/set-swap-space@49819abfb41bd9b44fb781159c033dba90353a7c
+        with:
+          swap-size-gb: 12
+
+      - name: Restore bridge files
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        with:
+          name: bridge-artifact
+          path: ./
+
+      - name: Setup vcpkg
+        uses: lukka/run-vcpkg@b1a0dd252f06b9e25b3c022a9a03bd7a427fb6a2
+        with:
+          vcpkgDirectory: /opt/artifacts/vcpkg
+          vcpkgGitCommitId: ${{ env.VCPKG_COMMIT_ID }}
+          doNotCache: true
+
+      - name: Install vcpkg dependencies
+        env:
+          VCPKG_BINARY_SOURCES: "clear"
+        shell: bash
+        run: |
+          "$VCPKG_ROOT/vcpkg" install --triplet x64-linux --x-install-root="$VCPKG_ROOT/installed"
+
+      - name: Build client in the upstream compatibility container
+        uses: rustdesk-org/run-on-arch-action@d3fcfbb632b84cf7f6bc772bfaaa2c2f4f8789a8
+        with:
+          arch: x86_64
+          distro: ubuntu18.04
+          githubToken: ""
+          dockerRunArgs: |
+            --volume "${PWD}:/workspace"
+            --volume "/opt/artifacts:/opt/artifacts"
+            --env S3WAY_ID_SERVER
+            --env S3WAY_RELAY_SERVER
+            --env S3WAY_PUBLIC_KEY
+          shell: /bin/bash
+          install: |
+            apt-get update -y
+            apt-get install -y \
+              build-essential clang cmake curl gcc git g++ \
+              libayatana-appindicator3-dev libasound2-dev libclang-10-dev \
+              libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
+              libgtk-3-dev libpulse-dev libva-dev libxcb-randr0-dev \
+              libxcb-shape0-dev libxcb-xfixes0-dev libxdo-dev libxfixes-dev \
+              llvm-10-dev nasm ninja-build pkg-config python3 \
+              unzip wget xz-utils libssl-dev
+            apt-get remove -y libopus-dev || true
+          run: |
+            set -euo pipefail
+            git config --global --add safe.directory /workspace
+            cd /opt
+            wget -O rust.tar.gz https://static.rust-lang.org/dist/rust-1.75.0-x86_64-unknown-linux-gnu.tar.gz
+            echo "473978b6f8ff216389f9e89315211c6b683cf95a966196e7914b46e8cf0d74f6  rust.tar.gz" | sha256sum -c -
+            tar -xzf rust.tar.gz
+            ./rust-1.75.0-x86_64-unknown-linux-gnu/install.sh
+            wget -O flutter.tar.xz https://storage.googleapis.com/flutter_infra_release/releases/stable/linux/flutter_linux_${{ env.FLUTTER_VERSION }}-stable.tar.xz
+            echo "a7c82f551a9eae018e078f6bb186171e5a77920d35a3d75a61d9a593d0a9e4ae  flutter.tar.xz" | sha256sum -c -
+            tar -xf flutter.tar.xz
+            git config --global --add safe.directory /opt/flutter
+            export PATH="/opt/flutter/bin:$PATH"
+            cd /opt/flutter
+            git apply /workspace/.github/patches/flutter_3.24.4_dropdown_menu_enableFilter.diff
+            cd /workspace
+            : "${S3WAY_ID_SERVER:?}" "${S3WAY_RELAY_SERVER:?}" "${S3WAY_PUBLIC_KEY:?}"
+            export VCPKG_ROOT=/opt/artifacts/vcpkg
+            export CARGO_INCREMENTAL=0
+            export DEB_ARCH=amd64
+            sed -i 's/\["cdylib", "staticlib", "rlib"\]/["cdylib"]/g' Cargo.toml
+            sed -i 's/set(APPLICATION_ID "com.carriez.flutter_hbb")/set(APPLICATION_ID "com.s3way.rdesk_client")/' flutter/linux/CMakeLists.txt
+            cargo build --locked --lib --release --features hwcodec,flutter,unix-file-copy-paste
+            grep -aFq "$S3WAY_PUBLIC_KEY" target/release/liblibrustdesk.so
+            cd flutter
+            flutter pub get --enforce-lockfile
+            cd ..
+            python3 ./build.py --flutter --skip-cargo --no-drm --hwcodec --unix-file-copy-paste
+
+      - name: Package client-only Debian package
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          debs=(rustdesk-*.deb)
+          test "${#debs[@]}" -eq 1
+          mkdir -p dist
+          file="dist/s3way-rdesk-client-$VERSION-linux-x64.deb"
+          bash .github/scripts/s3way-package-linux-deb.sh "${debs[0]}" "$VERSION" "$file"
+          sha256sum "$file" | sed 's|  dist/|  |' > "$file.sha256"
+
+      - name: Upload Debian client
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: s3way-rdesk-client-${{ env.VERSION }}-linux-x64-deb
+          path: dist/s3way-rdesk-client-*-linux-x64.deb*
+          if-no-files-found: error
+
+  build-appimage:
+    needs: build-linux
+    runs-on: ubuntu-22.04
+    timeout-minutes: 120
+    steps:
+      - name: Checkout source code
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          persist-credentials: false
+
+      - name: Download Debian client
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        with:
+          name: s3way-rdesk-client-${{ env.VERSION }}-linux-x64-deb
+          path: dist
+
+      - name: Build AppImage
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update -y
+          sudo apt-get install -y libarchive-tools libfuse2
+          sudo pip3 install "setuptools_scm<10"
+          sudo pip3 install git+https://github.com/rustdesk-org/appimage-builder.git@4ea36c95c6f3e29ff3c35807c1651ba353302f21
+          cp "dist/s3way-rdesk-client-$VERSION-linux-x64.deb" appimage/rustdesk.deb
+          cd appimage
+          sed -e 's|usr/share/rustdesk|usr/share/s3way-rdesk-client|g' \
+              -e 's|^    id: rustdesk$|    id: s3way-rdesk-client|' \
+              -e 's|^    name: rustdesk$|    name: s3way-rdesk-client|' \
+              -e "s|^    version: .*|    version: $VERSION|" \
+              -e '/^  update-information:/d' \
+              AppImageBuilder-x86_64.yml > S3wayAppImageBuilder.yml
+          bash ./build-apprun.sh x86_64
+          sudo appimage-builder --skip-tests --recipe ./S3wayAppImageBuilder.yml
+          cmp AppDir/AppRun appimage-build/AppRun/v2.0.0/AppRun-Release-x86_64
+          shopt -s nullglob
+          images=(s3way-rdesk-client-*.AppImage)
+          test "${#images[@]}" -eq 1
+          file="s3way-rdesk-client-$VERSION-linux-x64.AppImage"
+          mv "${images[0]}" "../dist/$file"
+          cd ../dist
+          sha256sum "$file" > "$file.sha256"
+
+      - name: Upload AppImage client
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: s3way-rdesk-client-${{ env.VERSION }}-linux-x64-appimage
+          path: dist/s3way-rdesk-client-*-linux-x64.AppImage*
+          if-no-files-found: error
+
+  build-macos:
+    needs: generate-bridge
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 360
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: arm64
+            runner: macos-26
+            target: aarch64-apple-darwin
+            vcpkg-triplet: arm64-osx
+          - arch: x86_64
+            runner: macos-26-intel
+            target: x86_64-apple-darwin
+            vcpkg-triplet: x64-osx
+    steps:
+      - name: Checkout source code
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          persist-credentials: false
+          submodules: recursive
+
+      - name: Install build runtime
+        shell: bash
+        run: |
+          brew install gnu-sed
+          echo "$(brew --prefix gnu-sed)/libexec/gnubin" >> "$GITHUB_PATH"
+          if ! command -v pkg-config >/dev/null; then
+            brew install pkg-config
+          fi
+          curl -fsSLO https://www.nasm.us/pub/nasm/releasebuilds/2.16.03/macosx/nasm-2.16.03-macosx.zip
+          echo "0d29bcd8a5fc617333f4549c7c1f93d1866a4a0915c40359e0a8585bb1a5aa75  nasm-2.16.03-macosx.zip" | shasum -a 256 -c -
+          unzip nasm-2.16.03-macosx.zip
+          sudo cp nasm-2.16.03/nasm /usr/local/bin/nasm
+
+      - name: Install matching Flutter SDK
+        uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2
+        with:
+          channel: stable
+          flutter-version: ${{ env.FLUTTER_MAC_VERSION }}
+
+      - name: Prepare Flutter 3.44 and macOS 12.3 deployment target
+        shell: bash
+        run: |
+          set -euo pipefail
+          flutter config --no-enable-swift-package-manager
+          bash .github/patches/apply_flutter_3.44_source_patches.sh
+          flutter_root="$(dirname "$(dirname "$(command -v flutter)")")"
+          sed -i 's/_setFramesEnabledState(false);/\/\/_setFramesEnabledState(false);/g' \
+            "$flutter_root/packages/flutter/lib/src/scheduler/binding.dart"
+          sed -i 's/MACOSX_DEPLOYMENT_TARGET=[0-9]*\.[0-9]*/MACOSX_DEPLOYMENT_TARGET=12.3/' build.py
+          sed -i "s/platform :osx, '.*'/platform :osx, '12.3'/" flutter/macos/Podfile
+          sed -i 's/osx_minimum_system_version = "[0-9]*\.[0-9]*"/osx_minimum_system_version = "12.3"/' Cargo.toml
+          sed -i 's/MACOSX_DEPLOYMENT_TARGET = [0-9]*\.[0-9]*;/MACOSX_DEPLOYMENT_TARGET = 12.3;/' flutter/macos/Runner.xcodeproj/project.pbxproj
+          sed -i 's/PRODUCT_BUNDLE_IDENTIFIER = com.carriez.flutterHbb/PRODUCT_BUNDLE_IDENTIFIER = com.s3way.rdesk-client/' flutter/macos/Runner/Configs/AppInfo.xcconfig
+          echo "MACOSX_DEPLOYMENT_TARGET=12.3" >> "$GITHUB_ENV"
+
+      - name: Restore matching bridge
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        with:
+          name: bridge-artifact-flutter-3.44
+          path: ./
+
+      - name: Restore Flutter packages
+        working-directory: flutter
+        run: flutter pub get --enforce-lockfile
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9
+        with:
+          toolchain: ${{ env.MAC_RUST_VERSION }}
+          targets: ${{ matrix.target }}
+          components: rustfmt
+
+      - name: Setup vcpkg
+        uses: lukka/run-vcpkg@b1a0dd252f06b9e25b3c022a9a03bd7a427fb6a2
+        with:
+          vcpkgGitCommitId: ${{ env.VCPKG_COMMIT_ID }}
+          doNotCache: true
+
+      - name: Install vcpkg dependencies
+        env:
+          VCPKG_BINARY_SOURCES: "clear"
+        run: '"$VCPKG_ROOT/vcpkg" install --triplet ${{ matrix.vcpkg-triplet }} --x-install-root="$VCPKG_ROOT/installed"'
+
+      - name: Build macOS client
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 ./build.py --flutter --hwcodec --unix-file-copy-paste
+          grep -aFq "$S3WAY_PUBLIC_KEY" target/release/liblibrustdesk.dylib
+          app=flutter/build/macos/Build/Products/Release/RustDesk.app
+          test -f "$app/Contents/MacOS/RustDesk"
+          lipo -verify_arch ${{ matrix.arch }} "$app/Contents/MacOS/RustDesk"
+          mkdir -p dist
+          COPYFILE_DISABLE=1 tar -czf "dist/s3way-macos-${{ matrix.arch }}.tar.gz" -C "$(dirname "$app")" RustDesk.app
+
+      - name: Upload architecture bundle
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: s3way-macos-${{ matrix.arch }}
+          path: dist/s3way-macos-${{ matrix.arch }}.tar.gz
+          if-no-files-found: error
+
+  package-macos-universal:
+    needs: build-macos
+    runs-on: macos-26
+    timeout-minutes: 60
+    steps:
+      - name: Checkout source code
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          persist-credentials: false
+
+      - name: Download arm64 bundle
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        with:
+          name: s3way-macos-arm64
+          path: macos-arm64
+
+      - name: Download x86_64 bundle
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        with:
+          name: s3way-macos-x86_64
+          path: macos-x86_64
+
+      - name: Merge and package Universal 2 app
+        shell: bash
+        run: |
+          set -euo pipefail
+          tar -xzf macos-arm64/s3way-macos-arm64.tar.gz -C macos-arm64
+          tar -xzf macos-x86_64/s3way-macos-x86_64.tar.gz -C macos-x86_64
+          mkdir -p dmg-root dist
+          app="dmg-root/S3way Rdesk Client.app"
+          python3 .github/scripts/s3way-merge-macos.py \
+            macos-arm64/RustDesk.app macos-x86_64/RustDesk.app "$app"
+          /usr/libexec/PlistBuddy -c "Set :CFBundleName S3way Rdesk Client" "$app/Contents/Info.plist"
+          /usr/libexec/PlistBuddy -c "Set :CFBundleDisplayName S3way Rdesk Client" "$app/Contents/Info.plist" || \
+            /usr/libexec/PlistBuddy -c "Add :CFBundleDisplayName string S3way Rdesk Client" "$app/Contents/Info.plist"
+          /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $VERSION" "$app/Contents/Info.plist"
+          /usr/libexec/PlistBuddy -c "Set :CFBundleVersion ${{ github.run_number }}" "$app/Contents/Info.plist"
+          bash .github/scripts/sign-macos-app.sh "$app" - flutter/macos/Runner/Release.entitlements
+          lipo -verify_arch arm64 x86_64 "$app/Contents/MacOS/RustDesk"
+          ln -s /Applications dmg-root/Applications
+          file="s3way-rdesk-client-$VERSION-macos-universal.dmg"
+          hdiutil create -volname "S3way Rdesk Client" -srcfolder dmg-root -format UDZO "dist/$file"
+          cd dist
+          shasum -a 256 "$file" > "$file.sha256"
+
+      - name: Upload macOS Universal client
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: s3way-rdesk-client-${{ env.VERSION }}-macos-universal
+          path: dist/s3way-rdesk-client-*-macos-universal.dmg*
+          if-no-files-found: error

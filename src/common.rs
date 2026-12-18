@@ -2515,7 +2515,7 @@ pub fn rustdesk_interval(i: Interval) -> ThrottledInterval {
     ThrottledInterval::new(i)
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 fn apply_s3way_client_profile() -> bool {
     let (Some(id_server), Some(relay_server), Some(key)) = (
         option_env!("S3WAY_ID_SERVER"),
@@ -2556,7 +2556,7 @@ fn apply_s3way_client_profile() -> bool {
 }
 
 pub fn load_custom_client() {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     if apply_s3way_client_profile() {
         return;
     }
