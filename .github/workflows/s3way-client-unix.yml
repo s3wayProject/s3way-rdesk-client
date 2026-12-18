@@ -213,6 +213,10 @@ jobs:
           sed -e 's|usr/share/rustdesk|usr/share/s3way-rdesk-client|g' \
               -e 's|^    id: rustdesk$|    id: s3way-rdesk-client|' \
               -e 's|^    name: rustdesk$|    name: s3way-rdesk-client|' \
+              -e 's|^    icon: rustdesk$|    icon: s3way-rdesk-client|' \
+              -e 's|/apps/rustdesk[.]png|/apps/s3way-rdesk-client.png|g' \
+              -e 's|/apps/rustdesk[.]svg|/apps/s3way-rdesk-client.svg|g' \
+              -e '/^[[:space:]]*-[[:space:]]*rm -rf [.]\/AppDir\/usr\/share\/applications[[:space:]]*$/d' \
               -e "s|^    version: .*|    version: $VERSION|" \
               -e '/^  update-information:/d' \
               AppImageBuilder-x86_64.yml > S3wayAppImageBuilder.yml
@@ -223,7 +227,8 @@ jobs:
           images=(s3way-rdesk-client-*.AppImage)
           test "${#images[@]}" -eq 1
           file="s3way-rdesk-client-$VERSION-linux-x64.AppImage"
-          mv "${images[0]}" "../dist/$file"
+          sudo install -d -m 0755 -o "$(id -u)" -g "$(id -g)" ../dist
+          sudo install -m 0755 -o "$(id -u)" -g "$(id -g)" "${images[0]}" "../dist/$file"
           cd ../dist
           sha256sum "$file" > "$file.sha256"
 
@@ -325,10 +330,31 @@ jobs:
         run: |
           set -euo pipefail
           python3 ./build.py --flutter --hwcodec --unix-file-copy-paste
-          grep -aFq "$S3WAY_PUBLIC_KEY" target/release/liblibrustdesk.dylib
+          echo "Verify embedded S3way server configuration"
+          python3 - <<'PYCODE'
+          import os
+          from pathlib import Path
+
+          library = Path("target/release/liblibrustdesk.dylib")
+          if not library.is_file():
+              raise SystemExit(f"Built macOS library not found: {library}")
+          data = library.read_bytes()
+          for name in ("S3WAY_ID_SERVER", "S3WAY_RELAY_SERVER", "S3WAY_PUBLIC_KEY"):
+              value = os.environ.get(name, "")
+              if not value or value.encode("utf-8") not in data:
+                  raise SystemExit(f"{name} not found in {library}")
+              print(f"{name}: verified")
+          PYCODE
           app=flutter/build/macos/Build/Products/Release/RustDesk.app
-          test -f "$app/Contents/MacOS/RustDesk"
-          lipo -verify_arch ${{ matrix.arch }} "$app/Contents/MacOS/RustDesk"
+          executable="$app/Contents/MacOS/RustDesk"
+          echo "Verify macOS application executable"
+          if [ ! -f "$executable" ]; then
+            echo "Application executable not found: $executable" >&2
+            ls -la "$app/Contents/MacOS" || true
+            exit 1
+          fi
+          lipo -archs "$executable"
+          lipo -verify_arch ${{ matrix.arch }} "$executable"
           mkdir -p dist
           COPYFILE_DISABLE=1 tar -czf "dist/s3way-macos-${{ matrix.arch }}.tar.gz" -C "$(dirname "$app")" RustDesk.app
 
