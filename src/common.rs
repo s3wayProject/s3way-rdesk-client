@@ -2515,7 +2515,51 @@ pub fn rustdesk_interval(i: Interval) -> ThrottledInterval {
     ThrottledInterval::new(i)
 }
 
+#[cfg(windows)]
+fn apply_s3way_client_profile() -> bool {
+    let (Some(id_server), Some(relay_server), Some(key)) = (
+        option_env!("S3WAY_ID_SERVER"),
+        option_env!("S3WAY_RELAY_SERVER"),
+        option_env!("S3WAY_PUBLIC_KEY"),
+    ) else {
+        return false;
+    };
+    if id_server.is_empty() || relay_server.is_empty() || key.is_empty() {
+        return false;
+    }
+
+    *config::APP_NAME.write().unwrap() = "S3way Rdesk Client".to_owned();
+
+    {
+        let mut hard = config::HARD_SETTINGS.write().unwrap();
+        hard.insert("conn-type".to_owned(), "outgoing".to_owned());
+        hard.insert("disable-installation".to_owned(), "Y".to_owned());
+        hard.insert("disable-account".to_owned(), "Y".to_owned());
+    }
+    {
+        let mut settings = config::OVERWRITE_SETTINGS.write().unwrap();
+        settings.insert("custom-rendezvous-server".to_owned(), id_server.to_owned());
+        settings.insert("relay-server".to_owned(), relay_server.to_owned());
+        settings.insert("key".to_owned(), key.to_owned());
+        settings.insert("direct-server".to_owned(), "N".to_owned());
+        settings.insert("enable-lan-discovery".to_owned(), "N".to_owned());
+    }
+    config::OVERWRITE_LOCAL_SETTINGS
+        .write()
+        .unwrap()
+        .insert("enable-check-update".to_owned(), "N".to_owned());
+    config::BUILTIN_SETTINGS
+        .write()
+        .unwrap()
+        .insert("hide-network-settings".to_owned(), "Y".to_owned());
+    true
+}
+
 pub fn load_custom_client() {
+    #[cfg(windows)]
+    if apply_s3way_client_profile() {
+        return;
+    }
     #[cfg(debug_assertions)]
     if let Ok(data) = std::fs::read_to_string("./custom.txt") {
         read_custom_client(data.trim());
