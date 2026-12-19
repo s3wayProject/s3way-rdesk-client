@@ -354,7 +354,7 @@ jobs:
             exit 1
           fi
           lipo -archs "$executable"
-          lipo -verify_arch ${{ matrix.arch }} "$executable"
+          lipo "$executable" -verify_arch ${{ matrix.arch }}
           mkdir -p dist
           COPYFILE_DISABLE=1 tar -czf "dist/s3way-macos-${{ matrix.arch }}.tar.gz" -C "$(dirname "$app")" RustDesk.app
 
@@ -403,7 +403,7 @@ jobs:
           /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $VERSION" "$app/Contents/Info.plist"
           /usr/libexec/PlistBuddy -c "Set :CFBundleVersion ${{ github.run_number }}" "$app/Contents/Info.plist"
           bash .github/scripts/sign-macos-app.sh "$app" - flutter/macos/Runner/Release.entitlements
-          lipo -verify_arch arm64 x86_64 "$app/Contents/MacOS/RustDesk"
+          lipo "$app/Contents/MacOS/RustDesk" -verify_arch arm64 x86_64
           ln -s /Applications dmg-root/Applications
           file="s3way-rdesk-client-$VERSION-macos-universal.dmg"
           hdiutil create -volname "S3way Rdesk Client" -srcfolder dmg-root -format UDZO "dist/$file"

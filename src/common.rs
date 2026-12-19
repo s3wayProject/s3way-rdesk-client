@@ -2516,12 +2516,19 @@ pub fn rustdesk_interval(i: Interval) -> ThrottledInterval {
 }
 
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+// Retain the actual embedded configuration in macOS dylibs even when LTO
+// lowers individual string copies to architecture-specific instructions.
+#[cfg_attr(target_os = "macos", used)]
+#[cfg_attr(target_os = "macos", no_mangle)]
+pub static S3WAY_EMBEDDED_PROFILE: [Option<&str>; 3] = [
+    option_env!("S3WAY_ID_SERVER"),
+    option_env!("S3WAY_RELAY_SERVER"),
+    option_env!("S3WAY_PUBLIC_KEY"),
+];
+
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 fn apply_s3way_client_profile() -> bool {
-    let (Some(id_server), Some(relay_server), Some(key)) = (
-        option_env!("S3WAY_ID_SERVER"),
-        option_env!("S3WAY_RELAY_SERVER"),
-        option_env!("S3WAY_PUBLIC_KEY"),
-    ) else {
+    let [Some(id_server), Some(relay_server), Some(key)] = S3WAY_EMBEDDED_PROFILE else {
         return false;
     };
     if id_server.is_empty() || relay_server.is_empty() || key.is_empty() {
