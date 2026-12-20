@@ -15,6 +15,7 @@ on:
       - "appimage/**"
       - ".github/workflows/s3way-client-unix.yml"
       - ".github/scripts/s3way-*"
+      - ".github/scripts/sign-macos-app.sh"
   workflow_dispatch:
 
 permissions:
@@ -387,7 +388,7 @@ jobs:
           name: s3way-macos-x86_64
           path: macos-x86_64
 
-      - name: Merge and package Universal 2 app
+      - name: Merge and sign Universal 2 app
         shell: bash
         run: |
           set -euo pipefail
@@ -403,7 +404,30 @@ jobs:
           /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $VERSION" "$app/Contents/Info.plist"
           /usr/libexec/PlistBuddy -c "Set :CFBundleVersion ${{ github.run_number }}" "$app/Contents/Info.plist"
           bash .github/scripts/sign-macos-app.sh "$app" - flutter/macos/Runner/Release.entitlements
-          lipo "$app/Contents/MacOS/RustDesk" -verify_arch arm64 x86_64
+
+      - name: Verify Universal 2 signatures and launch client
+        shell: bash
+        run: |
+          set -euo pipefail
+          app="dmg-root/S3way Rdesk Client.app"
+          for binary in "$app/Contents/MacOS/RustDesk" "$app/Contents/MacOS/service" \
+                        "$app/Contents/Frameworks/FlutterMacOS.framework/FlutterMacOS"; do
+            lipo "$binary" -verify_arch arm64 x86_64
+            for arch in arm64 x86_64; do
+              echo "Checking $binary ($arch)"
+              details=$(codesign -d --verbose=4 -a "$arch" "$binary" 2>&1)
+              if ! grep -qx 'Signature=adhoc' <<<"$details" || grep -q 'flags=.*runtime' <<<"$details"; then
+                echo "$details" >&2
+                exit 1
+              fi
+            done
+          done
+          "$app/Contents/MacOS/RustDesk" --version
+
+      - name: Package Universal 2 DMG
+        shell: bash
+        run: |
+          set -euo pipefail
           ln -s /Applications dmg-root/Applications
           file="s3way-rdesk-client-$VERSION-macos-universal.dmg"
           hdiutil create -volname "S3way Rdesk Client" -srcfolder dmg-root -format UDZO "dist/$file"
